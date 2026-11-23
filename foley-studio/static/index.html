@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Foley Studio — dźwięk z AI do fragmentów wideo</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">◖◗</span>
+    <span>Foley&nbsp;Studio</span>
+  </div>
+  <div class="project-name" id="projectName"></div>
+  <div class="topbar-actions">
+    <select id="projectSelect" title="Ostatnie projekty"><option value="">Projekty…</option></select>
+    <button class="btn ghost" id="newProjectBtn">＋ Nowy film</button>
+    <button class="btn ghost" id="settingsBtn">⚙ Ustawienia <span id="tokenPill" class="pill">token?</span></button>
+  </div>
+</header>
+
+<main>
+  <!-- ── Wgrywanie ─────────────────────────────────────────── -->
+  <section id="uploadSection" class="card upload-card">
+    <label id="dropzone" class="dropzone">
+      <input type="file" id="fileInput" accept="video/*,.mp4,.mov,.m4v,.mkv,.webm,.avi" hidden>
+      <div class="dz-icon">🎬</div>
+      <div class="dz-title">Przeciągnij film tutaj albo kliknij, żeby wybrać</div>
+      <div class="dz-sub">MP4, MOV, MKV, WEBM · film zostaje na Twoim komputerze, do AI idzie tylko zaznaczony fragment bez dźwięku</div>
+      <div class="progress hidden" id="uploadProgress"><div class="bar"></div><span class="label"></span></div>
+    </label>
+    <div id="envWarnings" class="warnings"></div>
+  </section>
+
+  <!-- ── Obszar roboczy ───────────────────────────────────── -->
+  <section id="workspace" class="hidden">
+    <div class="grid two">
+      <!-- Odtwarzacz + wybór fragmentu -->
+      <div class="card">
+        <div class="card-head">
+          <h2>1. Zaznacz fragment bez dźwięku</h2>
+          <span class="muted" id="videoMeta"></span>
+        </div>
+        <div class="player-wrap">
+          <video id="mainVideo" controls preload="auto" playsinline></video>
+        </div>
+
+        <div class="timeline" id="timeline">
+          <div class="tl-markers" id="tlMarkers"></div>
+          <div class="tl-track" id="tlTrack">
+            <div class="tl-region" id="tlRegion"></div>
+            <div class="tl-handle start" id="tlHandleStart" title="Początek (I)"></div>
+            <div class="tl-handle end" id="tlHandleEnd" title="Koniec (O)"></div>
+            <div class="tl-playhead" id="tlPlayhead"></div>
+          </div>
+          <div class="tl-scale"><span>00:00.00</span><span id="tlTotal"></span></div>
+        </div>
+
+        <div class="sel-row">
+          <div class="time-field">
+            <label for="startInput">Początek [s]</label>
+            <div class="inline">
+              <input type="number" id="startInput" step="0.01" min="0">
+              <button class="btn small" id="setStartBtn" title="Ustaw na bieżący czas (I)">⟦ teraz</button>
+            </div>
+            <span class="tc" id="startTc"></span>
+          </div>
+          <div class="time-field">
+            <label for="endInput">Koniec [s]</label>
+            <div class="inline">
+              <input type="number" id="endInput" step="0.01" min="0">
+              <button class="btn small" id="setEndBtn" title="Ustaw na bieżący czas (O)">teraz ⟧</button>
+            </div>
+            <span class="tc" id="endTc"></span>
+          </div>
+          <div class="time-field">
+            <label>Długość</label>
+            <div class="len" id="selLength">—</div>
+            <span class="tc" id="selWarn"></span>
+          </div>
+        </div>
+
+        <div class="transport">
+          <button class="btn small" id="frameBackBtn" title="Klatka wstecz (←)">◀ klatka</button>
+          <button class="btn small" id="frameFwdBtn" title="Klatka naprzód (→)">klatka ▶</button>
+          <button class="btn small primary-outline" id="playSelBtn" title="Odtwórz zaznaczenie (P)">▶ Odtwórz zaznaczenie</button>
+          <label class="check"><input type="checkbox" id="loopSel"> pętla</label>
+          <span class="muted kbd-hint">Skróty: <kbd>Spacja</kbd> <kbd>I</kbd>/<kbd>O</kbd> <kbd>←</kbd>/<kbd>→</kbd> <kbd>Shift</kbd>+strzałki = 1 s <kbd>P</kbd></span>
+        </div>
+      </div>
+
+      <!-- Generowanie -->
+      <div class="card">
+        <div class="card-head"><h2>2. Wygeneruj propozycje</h2></div>
+        <div class="field">
+          <label for="modelSelect">Model (Hugging Face Space)</label>
+          <select id="modelSelect"></select>
+          <div class="hint" id="modelNotes"></div>
+        </div>
+        <div class="field">
+          <label for="promptInput">Opis dźwięku <span class="muted">(opcjonalnie, najlepiej po angielsku)</span></label>
+          <textarea id="promptInput" rows="3" placeholder="np. creaky wooden door opening slowly / heavy metal door slam"></textarea>
+        </div>
+        <div class="field" id="negField">
+          <label for="negInput">Czego unikać <span class="muted">(negative prompt)</span></label>
+          <input type="text" id="negInput" placeholder="np. music, speech">
+        </div>
+        <div class="field row">
+          <div>
+            <label for="numVariants">Liczba propozycji</label>
+            <input type="number" id="numVariants" min="1" max="8" value="3">
+          </div>
+          <details class="advanced">
+            <summary>Zaawansowane</summary>
+            <div class="adv-grid">
+              <label>Seed startowy <input type="number" id="seedInput" placeholder="losowy"></label>
+              <label>Kroki <input type="number" id="stepsInput" min="1" max="200"></label>
+              <label>CFG / guidance <input type="number" id="cfgInput" step="0.1" min="0" max="30"></label>
+            </div>
+          </details>
+        </div>
+        <div class="sel-summary" id="genSummary"></div>
+        <button class="btn primary big" id="generateBtn">✨ Generuj propozycje</button>
+        <div class="msg" id="genMsg"></div>
+      </div>
+    </div>
+
+    <div class="grid two">
+      <!-- Warianty -->
+      <div class="card">
+        <div class="card-head">
+          <h2>3. Propozycje</h2>
+          <span class="muted" id="variantsCount"></span>
+        </div>
+        <div id="batches" class="batches">
+          <div class="empty">Tu pojawią się wygenerowane warianty. Generowanie jednego trwa zwykle 10–60 s (plus kolejka na Hugging Face).</div>
+        </div>
+      </div>
+
+      <!-- Podgląd + eksport -->
+      <div class="col-sticky">
+        <div class="card">
+          <div class="card-head"><h2>Podgląd z obrazem</h2></div>
+          <div class="player-wrap small">
+            <video id="previewVideo" controls playsinline></video>
+            <div class="preview-empty" id="previewEmpty">Kliknij „▶ Z obrazem” przy wariancie</div>
+          </div>
+          <div class="mini-tl" id="miniTl"><div class="mini-region" id="miniRegion"></div><div class="mini-head" id="miniHead"></div></div>
+          <div class="preview-caption" id="previewCaption"></div>
+          <div class="inline gap">
+            <button class="btn small" id="previewOrigBtn" disabled>▶ Oryginał w tym oknie</button>
+            <button class="btn small" id="previewBackBtn" disabled>▶ Wróć do wariantu</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>4. Miks i eksport</h2></div>
+          <div class="field">
+            <label>Co z oryginalnym dźwiękiem w fragmencie</label>
+            <div class="seg-control">
+              <label><input type="radio" name="mixMode" value="replace" checked> Zastąp</label>
+              <label><input type="radio" name="mixMode" value="mix"> Zmiksuj z AI</label>
+            </div>
+          </div>
+          <div class="field row">
+            <label>Przenikanie na brzegach [ms] <input type="number" id="fadeInput" value="40" min="0" max="2000" step="10"></label>
+            <label id="origDbWrap" class="hidden">Oryginał w fragmencie [dB] <input type="number" id="origDbInput" value="-6" min="-60" max="12" step="1"></label>
+          </div>
+          <div class="hint">Te ustawienia działają też w podglądzie. Poza fragmentem oryginalny dźwięk zostaje bez zmian, a obraz jest kopiowany bez rekompresji.</div>
+          <div class="export-list" id="exportList"><div class="empty small">Zaznacz „Do eksportu” przy wybranym wariancie (po jednym na fragment).</div></div>
+          <button class="btn primary big" id="exportBtn" disabled>⬇ Eksportuj cały film</button>
+          <div class="msg" id="exportMsg"></div>
+          <div class="exports" id="exportsHistory"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ── Ustawienia ─────────────────────────────────────────────── -->
+<dialog id="settingsDialog">
+  <form method="dialog" class="dialog-body">
+    <h2>Ustawienia</h2>
+    <div class="field">
+      <label for="tokenInput">Hugging Face token (HF_TOKEN)</label>
+      <input type="password" id="tokenInput" placeholder="hf_…" autocomplete="off">
+      <div class="hint" id="tokenStatus"></div>
+      <label class="check"><input type="checkbox" id="tokenPersist"> zapisz w pliku <code>.env</code></label>
+      <div class="hint">Token z <a href="https://huggingface.co/settings/tokens" target="_blank" rel="noopener">huggingface.co/settings/tokens</a>. Dzięki niemu generowanie liczy się do limitu GPU Twojego konta (PRO ma większy).</div>
+    </div>
+    <div class="inline gap">
+      <button type="button" class="btn primary" id="saveTokenBtn">Zapisz token</button>
+      <button type="button" class="btn ghost" id="clearTokenBtn">Usuń token</button>
+    </div>
+    <hr>
+    <h3>Środowisko</h3>
+    <div id="envStatus" class="env-status"></div>
+    <h3>API Spaces</h3>
+    <div class="hint">Endpointy i kolejność argumentów są w <code>app/spaces_config.py</code>. Tu zobaczysz aktualne API Space'a, jeśli coś przestanie działać.</div>
+    <div id="apiButtons" class="inline gap"></div>
+    <pre id="apiOutput" class="api-output hidden"></pre>
+    <div class="dialog-actions"><button class="btn">Zamknij</button></div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
