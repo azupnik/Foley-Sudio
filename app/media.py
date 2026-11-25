@@ -183,6 +183,71 @@ def extract_audio_wav(src_media: Path, dst_wav: Path, max_duration: float) -> No
           "-c:a", "pcm_s16le", str(dst_wav)])
 
 
+def find_attack(path: Path, threshold_db: float = -12.0, sr: int = 16000,
+                window: float = 0.005, hop: float = 0.001) -> float | None:
+    """Czas ataku dźwięku w pliku [s]: pierwsze przekroczenie progu (szczyt obwiedni RMS 5 ms - 12 dB),
+    tak jak w wersji FINAL ze sprintu 6. Pliki z ElevenLabs mają często kilkadziesiąt ms ciszy
+    albo narastania przed uderzeniem, więc do znacznika dosuwamy atak, a nie początek pliku."""
+    from array import array
+
+    proc = subprocess.run([config.FFMPEG, "-v", "error", "-i", str(path), "-vn", "-ac", "1",
+                           "-ar", str(sr), "-f", "f32le", "-"], capture_output=True, timeout=120)
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    x = array("f")
+    x.frombytes(proc.stdout[: len(proc.stdout) // 4 * 4])
+    n, h = max(1, int(window * sr)), max(1, int(hop * sr))
+    if len(x) < n:
+        return None
+    csum = [0.0]
+    acc = 0.0
+    for v in x:
+        acc += v * v
+        csum.append(acc)
+    env = [(csum[i + n] - csum[i]) / n for i in range(0, len(x) - n + 1, h)]   # moc (RMS^2)
+    peak = max(env)
+    if peak <= 1e-10:   # cisza
+        return None
+    thr = peak * 10 ** (threshold_db / 10.0)   # próg w dziedzinie mocy
+    k = next(i for i, e in enumerate(env) if e >= thr)
+    return round(k * h / sr, 4)
+
+
+def place_audio(src_media: Path, dst_wav: Path, seg_len: float, offset: float) -> None:
+    """Dźwięk w oknie fragmentu: t=0 pliku źródłowego ląduje `offset` s od początku fragmentu
+    (offset < 0 = obcięty początek pliku). Wynik: WAV 48 kHz stereo o długości dokładnie seg_len."""
+    sr = config.MIX_SAMPLE_RATE
+    chain = [f"aresample={sr}", "aformat=sample_fmts=fltp:channel_layouts=stereo"]
+    if offset >= 0:
+        chain.append(f"adelay=delays={round(offset * sr)}S:all=1")
+    else:
+        chain += [f"atrim=start={_fmt(-offset)}", "asetpts=PTS-STARTPTS", "afade=t=in:st=0:d=0.004"]
+    chain += [f"apad=whole_dur={_fmt(seg_len)}", f"atrim=0:{_fmt(seg_len)}"]
+    _run([config.FFMPEG, "-y", "-v", "error", "-i", str(src_media), "-vn", "-map", "0:a:0",
+          "-af", ",".join(chain), "-c:a", "pcm_s16le", str(dst_wav)])
+
+
+def max_momentary_lufs(path: Path, start: float | None = None,
+                       duration: float | None = None) -> float | None:
+    """Najwyższa głośność chwilowa (EBU R128 momentary, okno 400 ms) — „jak głośne jest uderzenie”.
+    Zintegrowana głośność krótkiego akcentu w cichym fragmencie nic nie mówi o tym, jak głośno go słychać."""
+    cmd = [config.FFMPEG, "-hide_banner", "-nostats"]
+    if start is not None:
+        cmd += ["-ss", _fmt(max(0.0, start))]
+    cmd += ["-i", str(path)]
+    if duration is not None:
+        cmd += ["-t", _fmt(duration)]
+    cmd += ["-map", "0:a:0", "-af", "ebur128=framelog=info", "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120,
+                              encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return None
+    vals = [float(m) for m in re.findall(r"\sM:\s*(-?\d+(?:\.\d+)?)", proc.stderr)]
+    vals = [v for v in vals if v > -69.5]
+    return round(max(vals), 1) if vals else None
+
+
 def loudness_lufs(path: Path, start: float | None = None, duration: float | None = None,
                   stream: str = "0:a:0") -> float | None:
     """Zintegrowana głośność (EBU R128). None, jeśli brak dźwięku."""

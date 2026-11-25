@@ -44,6 +44,16 @@ EXPORT_AUDIO_BITRATE = os.getenv("EXPORT_AUDIO_BITRATE", "256k")
 HOST = os.getenv("HOST", "127.0.0.1")
 PORT = int(os.getenv("PORT", "8000"))
 
+# ElevenLabs Sound Effects (tekst → dźwięk) i Gemini (podpowiedź opisu dźwięku) — klucze z .env
+ELEVENLABS_API_KEY = (os.getenv("ELEVENLABS_API_KEY") or "").strip() or None
+ELEVENLABS_MODEL = os.getenv("ELEVENLABS_MODEL", "eleven_text_to_sound_v3")
+GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip() or None
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+# Gdy główny model jest przeciążony (503), ma wyczerpany limit (429) albo jest niedostępny,
+# próbujemy kolejnych z listy (po przecinku):
+GEMINI_FALLBACK_MODELS = [m.strip() for m in os.getenv(
+    "GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-flash-lite-latest").split(",") if m.strip()]
+
 # ---------------------------------------------------------------------------
 # Token Hugging Face: z .env albo ustawiany z UI (w pamięci, opcjonalnie zapis do .env)
 # ---------------------------------------------------------------------------

@@ -14,7 +14,12 @@ const state = {
   preview: null,        // { kind: "variant"|"original", vid, window_start, window_end, segment_start, segment_end }
   lastVariantPreview: null,
   variantSig: {},       // vid -> sygnatura ostatniego renderu
+  marker: null,         // znacznik akcentu (czas w filmie, s) — dla ElevenLabs
 };
+const EL = "elevenlabs";
+// dB: o ile szczyt akcentu (głośność chwilowa 400 ms) ma być nad otoczeniem przy „dopasuj do otoczenia”.
+// Punkt startowy do korekty suwakiem (w scenie z kilofem z There Will Be Blood prawdziwe uderzenie było +2,3 dB).
+const ACCENT_OVER_AMBIENCE = 6;
 
 /* ───────────── narzędzia ───────────── */
 async function api(path, opts = {}) {
@@ -67,6 +72,10 @@ async function loadStatus() {
   env.push(row(!!s.ffmpeg.ffprobe, "ffprobe", s.ffmpeg.ffprobe || "nie znaleziono w PATH"));
   env.push(row(!!s.gradio_client, "gradio_client", s.gradio_client || "nie zainstalowany"));
   env.push(row(s.hf_token_set, "HF_TOKEN", s.hf_token_set ? s.hf_token_masked : "brak — wklej wyżej albo w pliku .env"));
+  env.push(row(s.elevenlabs_key_set, "ELEVENLABS_API_KEY", s.elevenlabs_key_set ? "ustawiony (.env)" : "brak — dopisz w .env i uruchom serwer ponownie"));
+  env.push(row(s.gemini.available, "GEMINI_API_KEY", s.gemini.available
+    ? `ustawiony (.env) · model ${s.gemini.model}, zapasowe: ${(s.gemini.fallback || []).join(", ") || "brak"}`
+    : "brak — dopisz w .env i uruchom serwer ponownie"));
   $("#envStatus").innerHTML = env.join("");
   function row(ok, name, val) { return `<div class="${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"} <b>${name}</b>: ${esc(val)}</div>`; }
 
@@ -78,9 +87,14 @@ async function loadStatus() {
 
   const sel = $("#modelSelect");
   const prev = sel.value;
-  sel.innerHTML = s.models.map((m) => `<option value="${m.key}">${esc(m.label)} — ${esc(m.space_id)}</option>`).join("");
+  sel.innerHTML = s.models.map((m) => `<option value="${m.key}" ${m.available ? "" : "disabled"}>${esc(m.label)}${
+    m.kind === "hf" ? ` — ${esc(m.space_id)}` : ""}${m.available ? "" : " (brak klucza w .env)"}</option>`).join("");
   if (prev) sel.value = prev;
-  $("#apiButtons").innerHTML = s.models.map((m) => `<button type="button" class="btn small" data-api="${m.key}">Pokaż API: ${esc(m.label)}</button>`).join("");
+  $("#apiButtons").innerHTML = s.models.filter((m) => m.kind === "hf").map((m) =>
+    `<button type="button" class="btn small" data-api="${m.key}">Pokaż API: ${esc(m.label)}</button>`).join("");
+  $("#suggestBtn").disabled = !s.gemini.available;
+  $("#suggestBtn").title = s.gemini.available ? "Gemini obejrzy zaznaczony fragment (bez dźwięku) i zaproponuje opis"
+    : "Brak GEMINI_API_KEY w .env";
   onModelChange();
 }
 
@@ -90,14 +104,101 @@ function currentModel() {
 function onModelChange() {
   const m = currentModel();
   if (!m) return;
+  const isEL = m.key === EL;
   $("#negField").classList.toggle("hidden", !m.supports_negative_prompt);
   $("#negInput").value = m.default_negative_prompt || "";
-  $("#stepsInput").placeholder = m.default_steps;
-  $("#cfgInput").placeholder = m.default_cfg;
+  $("#advancedBox").classList.toggle("hidden", isEL);
+  document.querySelectorAll(".el-only").forEach((el) => el.classList.toggle("hidden", !isEL));
+  $("#stepsInput").placeholder = m.default_steps ?? "";
+  $("#cfgInput").placeholder = m.default_cfg ?? "";
   $("#seedInput").disabled = !m.supports_seed;
   $("#seedInput").placeholder = m.supports_seed ? "losowy" : "brak w tym Space";
-  $("#modelNotes").textContent = `${m.notes || ""} Endpoint: ${m.api_name}`;
+  $("#promptHint").textContent = isEL ? "(wymagany — ElevenLabs nie widzi obrazu; po angielsku)"
+    : "(opcjonalnie, najlepiej po angielsku)";
+  $("#modelNotes").textContent = isEL ? m.notes : `${m.notes || ""} Endpoint: ${m.api_name}`;
   updateSelectionUI();
+}
+
+/* ───────────── znacznik akcentu (ElevenLabs) ───────────── */
+function setMarker(t) {
+  state.marker = t == null || isNaN(t) ? null : round3(clamp(t, 0, duration()));
+  updateMarkerUI();
+}
+
+function updateMarkerUI() {
+  if (!state.project) return;
+  const line = $("#tlAccent");
+  const hint = $("#markerHint");
+  const inp = $("#markerInput");
+  if (state.marker == null) {
+    line.classList.add("hidden");
+    if (document.activeElement !== inp) inp.value = "";
+    hint.innerHTML = "Przewiń na klatkę kontaktu (←/→ klatka po klatce) i naciśnij <kbd>M</kbd>. Bez znacznika dźwięk zaczyna się z początkiem fragmentu.";
+    hint.className = "hint";
+    return;
+  }
+  line.classList.remove("hidden");
+  line.style.left = (state.marker / duration()) * 100 + "%";
+  if (document.activeElement !== inp) inp.value = state.marker.toFixed(3);
+  const inside = state.marker >= state.start - 1e-3 && state.marker <= state.end + 1e-3;
+  hint.textContent = inside
+    ? `Atak dźwięku wyląduje w ${tc(state.marker)} (${(state.marker - state.start).toFixed(2)} s od początku fragmentu).`
+    : "Znacznik jest poza zaznaczonym fragmentem — przesuń go albo zmień zaznaczenie.";
+  hint.className = "hint" + (inside ? "" : " warn");
+}
+
+/* ───────────── podpowiedź Gemini ───────────── */
+async function suggest() {
+  const btn = $("#suggestBtn");
+  btn.disabled = true;
+  $("#suggestInfo").textContent = "Gemini ogląda fragment (bez dźwięku)…";
+  $("#suggestions").innerHTML = "";
+  try {
+    const r = await api(`/api/projects/${state.project.id}/suggest`, {
+      method: "POST", body: { start: state.start, end: state.end, n: 3 },
+    });
+    state.project.suggestions = [...(state.project.suggestions || []), r];
+    renderSuggestions(r);
+  } catch (err) {
+    $("#suggestInfo").textContent = "";
+    $("#suggestions").innerHTML = `<div class="msg err">${esc(err.message)}</div>`;
+  } finally {
+    btn.disabled = !state.status.gemini.available;
+  }
+}
+
+function renderSuggestions(r) {
+  const box = $("#suggestions");
+  if (!r) { box.innerHTML = ""; $("#suggestInfo").textContent = ""; return; }
+  $("#suggestInfo").textContent = `${r.model} · ${r.elapsed} s · fragment ${tc(r.start)}–${tc(r.end)}`;
+  box.innerHTML = (r.scene ? `<div class="sugg-scene">${esc(r.scene)}</div>` : "") + r.suggestions.map((s, i) => `
+    <div class="sugg" data-i="${i}" title="Kliknij, żeby wstawić opis">
+      <span class="kind ${s.kind}">${s.kind === "tlo" ? "tło" : "akcent"}</span>
+      <div class="txt"><div class="p">${esc(s.prompt)}</div><div class="why">${esc(s.why)}</div></div>
+      ${s.moment != null ? `<button type="button" class="btn small at" data-at="${i}"
+        title="Przewiń tutaj i ustaw znacznik — sprawdź na klatce, czasy Gemini bywają przesunięte">⌖ ~${tc(r.start + s.moment)}</button>` : ""}
+    </div>`).join("");
+  box.querySelectorAll(".sugg").forEach((el) => {
+    el.onclick = (e) => {
+      const s = r.suggestions[+el.dataset.i];
+      if (e.target.dataset.at != null) {
+        const t = r.start + s.moment;
+        $("#mainVideo").pause();
+        $("#mainVideo").currentTime = t;
+        setMarker(t);
+        toast("Znacznik ustawiony z podpowiedzi — sprawdź klatkę (←/→) i popraw klawiszem M");
+        return;
+      }
+      $("#promptInput").value = s.prompt;
+      if (currentModel()?.key === EL) $("#loopInput").checked = s.kind === "tlo";
+      box.querySelectorAll(".sugg").forEach((x) => x.classList.toggle("picked", x === el));
+    };
+  });
+}
+
+function lastSuggestionForSelection() {
+  const list = state.project?.suggestions || [];
+  return [...list].reverse().find((r) => segKey(r.start, r.end) === segKey(state.start, state.end)) || null;
 }
 
 /* ───────────── projekty ───────────── */
@@ -130,7 +231,9 @@ async function openProject(pid) {
   const last = p.batches[p.batches.length - 1];
   if (last) { state.start = last.start; state.end = last.end; }
   else { state.start = 0; state.end = Math.min(info.duration, 3); }
+  state.marker = last && last.model === EL ? (last.marker ?? null) : null;
   updateSelectionUI();
+  renderSuggestions(lastSuggestionForSelection());
   resetPreview();
   renderVariants();
   renderExports();
@@ -209,7 +312,11 @@ function updateSelectionUI() {
   const w = $("#selWarn");
   w.textContent = warn;
   w.className = "tc" + (warn ? " warn" : "");
-  $("#genSummary").innerHTML = `Fragment: <b>${tc(start)}</b> → <b>${tc(end)}</b> (${len.toFixed(2)} s). Do modelu trafi tylko obraz z tego przedziału, bez dźwięku.`;
+  $("#genSummary").innerHTML = m && m.key === EL
+    ? `Fragment: <b>${tc(start)}</b> → <b>${tc(end)}</b> (${len.toFixed(2)} s). ElevenLabs dostaje tylko opis; ` +
+      (state.marker != null ? `atak dźwięku trafi w <b>${tc(state.marker)}</b>.` : "dźwięk zacznie się z początkiem fragmentu.")
+    : `Fragment: <b>${tc(start)}</b> → <b>${tc(end)}</b> (${len.toFixed(2)} s). Do modelu trafi tylko obraz z tego przedziału, bez dźwięku.`;
+  updateMarkerUI();
   $("#generateBtn").disabled = len < minSeg;
   const n = parseInt($("#numVariants").value, 10) || 1;
   $("#generateBtn").textContent = `✨ Generuj ${n} ${n === 1 ? "propozycję" : n < 5 ? "propozycje" : "propozycji"}`;
@@ -282,6 +389,14 @@ function initTimeline() {
   $("#frameBackBtn").onclick = () => stepFrame(-1);
   $("#frameFwdBtn").onclick = () => stepFrame(1);
   $("#playSelBtn").onclick = playSelection;
+  $("#setMarkerBtn").onclick = () => { setMarker(video.currentTime); updateSelectionUI(); };
+  $("#clearMarkerBtn").onclick = () => { setMarker(null); updateSelectionUI(); };
+  $("#markerInput").addEventListener("change", (e) => {
+    const t = parseFloat(e.target.value);
+    setMarker(isNaN(t) ? null : t);
+    if (!isNaN(t)) video.currentTime = t;
+    updateSelectionUI();
+  });
 }
 
 function stepFrame(dir, seconds = null) {
@@ -318,6 +433,11 @@ function initShortcuts() {
       case "i": case "I": $("#setStartBtn").click(); break;
       case "o": case "O": $("#setEndBtn").click(); break;
       case "p": case "P": playSelection(); break;
+      case "m": case "M":
+        setMarker(v.currentTime);
+        updateSelectionUI();
+        if (currentModel()?.key !== EL) toast("Znacznik akcentu działa dla ElevenLabs — wybierz to źródło w kroku 2");
+        break;
       case "ArrowLeft": e.preventDefault(); stepFrame(-1, e.shiftKey ? 1 : null); break;
       case "ArrowRight": e.preventDefault(); stepFrame(1, e.shiftKey ? 1 : null); break;
       default: return;
@@ -341,7 +461,20 @@ async function generate() {
   const steps = $("#stepsInput").value.trim();
   if (steps !== "") body.steps = parseInt(steps, 10);
   const cfg = $("#cfgInput").value.trim();
-  if (cfg !== "") body.cfg = parseFloat(cfg);
+  if (cfg !== "" && m.key !== EL) body.cfg = parseFloat(cfg);
+  if (m.key === EL) {
+    delete body.steps; delete body.seed;
+    if (!body.prompt.trim()) {
+      setMsg($("#genMsg"), "ElevenLabs nie widzi obrazu — wpisz opis dźwięku albo kliknij „Podpowiedz opis”.", "err");
+      return;
+    }
+    body.marker = state.marker;
+    body.loop = $("#loopInput").checked;
+    const dur = $("#soundDurInput").value.trim();
+    if (dur !== "") body.sound_duration = parseFloat(dur);
+    const inf = $("#influenceInput").value.trim();
+    if (inf !== "") body.influence = parseFloat(inf);
+  }
 
   $("#generateBtn").disabled = true;
   setMsg($("#genMsg"), "Wysyłanie do kolejki…");
@@ -407,7 +540,10 @@ function renderVariants() {
             <div class="batch-title">Seria #${b.no} · ${esc(m ? m.label : b.model)}</div>
             <div class="batch-meta">${tc(b.start)} → ${tc(b.end)} (${(b.end - b.start).toFixed(2)} s)
               · ${b.prompt ? `<span class="prompt">„${esc(b.prompt)}”</span>` : "bez promptu"}
-              ${b.negative_prompt ? ` · bez: ${esc(b.negative_prompt)}` : ""} · kroki ${b.steps} · CFG ${b.cfg}</div>
+              ${b.model === EL
+                ? ` · ${b.marker != null ? `znacznik ${tc(b.marker)}` : "od początku fragmentu"}
+                    · influence ${b.influence ?? "0.3 / 0.6 / 0.9"} · długość ${b.sound_duration ? b.sound_duration + " s" : "auto"}${b.loop ? " · tło (pętla)" : ""}`
+                : `${b.negative_prompt ? ` · bez: ${esc(b.negative_prompt)}` : ""} · kroki ${b.steps} · CFG ${b.cfg}`}</div>
           </div>
           <div class="inline gap">
             <button class="btn small" data-act="select-range">⌖ Zaznacz fragment</button>
@@ -451,7 +587,9 @@ function variantCard(v) {
   card.className = "variant";
   card.dataset.vid = v.id;
   const statusTxt = { queued: "w kolejce", running: "generowanie…", done: "gotowe", error: "błąd" }[v.status];
-  const seed = v.seed != null ? `seed ${v.seed}` : "seed losowy";
+  const seed = v.model === EL
+    ? `influence ${v.influence}${v.attack_in_file != null ? ` · atak ${Math.round(v.attack_in_file * 1000)} ms od początku pliku → na znaczniku` : ""}`
+    : v.seed != null ? `seed ${v.seed}` : "seed losowy";
   const gain = state.gains[v.id] ?? 0;
   const pid = state.project.id;
   card.innerHTML = `
@@ -497,12 +635,19 @@ function variantCard(v) {
       try {
         const r = await api(`/api/projects/${state.project.id}/loudness?start=${v.start}&end=${v.end}`);
         const ref = r.around;
-        if (ref == null || v.lufs == null) { toast("Brak dźwięku w otoczeniu albo w wariancie — ustaw głośność ręcznie.", true); return; }
-        const g = clamp(Math.round((ref - v.lufs) * 2) / 2, -30, 18);
+        // Akcent (ElevenLabs ze znacznikiem): szczyt uderzenia ACCENT_OVER_AMBIENCE dB nad otoczeniem.
+        // Tło i wyniki video-to-audio: średnia głośność wariantu = głośność otoczenia.
+        const accent = v.model === EL && v.marker != null && v.lufs_peak != null;
+        const own = accent ? v.lufs_peak : v.lufs;
+        if (ref == null || own == null) { toast("Brak dźwięku w otoczeniu albo w wariancie — ustaw głośność ręcznie.", true); return; }
+        const target = accent ? ref + ACCENT_OVER_AMBIENCE : ref;
+        const g = clamp(Math.round((target - own) * 2) / 2, -30, 18);
         state.gains[v.id] = g;
         range.value = g;
         range.oninput();
-        toast(`Otoczenie: ${ref} LUFS → wzmocnienie ${g > 0 ? "+" : ""}${g} dB`);
+        toast(accent
+          ? `Otoczenie: ${ref} LUFS → szczyt uderzenia ${ACCENT_OVER_AMBIENCE} dB wyżej → ${g > 0 ? "+" : ""}${g} dB`
+          : `Otoczenie: ${ref} LUFS → wzmocnienie ${g > 0 ? "+" : ""}${g} dB`);
         if (state.preview?.vid === v.id) previewVariant(v.id);
         renderExportList();
       } catch (err) { toast(err.message, true); }
@@ -739,6 +884,7 @@ async function main() {
   $("#modelSelect").onchange = onModelChange;
   $("#numVariants").oninput = updateSelectionUI;
   $("#generateBtn").onclick = generate;
+  $("#suggestBtn").onclick = suggest;
   $("#exportBtn").onclick = exportFilm;
   document.querySelectorAll('input[name="mixMode"]').forEach((r) => r.onchange = () => {
     $("#origDbWrap").classList.toggle("hidden", mixParams().mode !== "mix");

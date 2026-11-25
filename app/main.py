@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, hf_client, media
+from . import config, elevenlabs_client, gemini_client, hf_client, media
 from .spaces_config import SPACES
 from .store import export_pool, generation_pool, jobs, new_id, projects
 
@@ -26,6 +26,12 @@ log = logging.getLogger("foley")
 
 ALLOWED_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi"}
 MIN_SEGMENT = 1.0  # s — MMAudio przyjmuje duration >= 1
+EL = "elevenlabs"  # klucz modelu ElevenLabs (nie jest Space'em na Hugging Face)
+EL_PREROLL = 0.3   # s zapasu w generowanym dźwięku przed atakiem (pliki ElevenLabs mają ciszę na początku)
+
+
+def _model_label(key: str) -> str:
+    return elevenlabs_client.LABEL if key == EL else SPACES[key].label
 
 
 @asynccontextmanager
@@ -61,6 +67,17 @@ class GenerateRequest(BaseModel):
     seed: int | None = None
     steps: int | None = Field(None, ge=1, le=200)
     cfg: float | None = Field(None, ge=0.0, le=30.0)
+    # tylko ElevenLabs:
+    marker: float | None = None          # czas w filmie [s], w który ma trafić atak dźwięku
+    influence: float | None = Field(None, ge=0.0, le=1.0)   # None = kolejne warianty 0.3 / 0.6 / 0.9
+    sound_duration: float | None = Field(None, ge=0.5, le=30.0)
+    loop: bool = False                   # tło zapętlone (np. deszcz, szum)
+
+
+class SuggestRequest(BaseModel):
+    start: float
+    end: float
+    n: int = Field(3, ge=1, le=5)
 
 
 class MixParams(BaseModel):
@@ -145,17 +162,21 @@ def _run_variant(pid: str, vid: str) -> None:
     projects.update_variant(pid, vid, status="running", started=time.time())
     t0 = time.time()
     try:
-        seg = _ensure_segment(p, v["start"], v["end"])
-        result = hf_client.generate(
-            v["model"], video_path=seg, prompt=v["prompt"], negative_prompt=v["negative_prompt"],
-            seed=v["seed"], steps=v["steps"], cfg=v["cfg"], duration=v["end"] - v["start"],
-            token=config.get_hf_token())
         wav_rel = f"variants/{vid}.wav"
         wav = projects.dir(pid) / wav_rel
-        media.extract_audio_wav(result, wav, v["end"] - v["start"])
+        extra = {}
+        if v["model"] == EL:
+            extra = _run_elevenlabs(pid, v, wav)
+        else:
+            seg = _ensure_segment(p, v["start"], v["end"])
+            result = hf_client.generate(
+                v["model"], video_path=seg, prompt=v["prompt"], negative_prompt=v["negative_prompt"],
+                seed=v["seed"], steps=v["steps"], cfg=v["cfg"], duration=v["end"] - v["start"],
+                token=config.get_hf_token())
+            media.extract_audio_wav(result, wav, v["end"] - v["start"])
         lufs = media.loudness_lufs(wav)
         projects.update_variant(pid, vid, status="done", wav=wav_rel, lufs=lufs,
-                                elapsed=round(time.time() - t0, 1), error=None)
+                                elapsed=round(time.time() - t0, 1), error=None, **extra)
         log.info("Wariant %s gotowy (%.1f s)", vid, time.time() - t0)
     except Exception as exc:  # noqa: BLE001
         log.exception("Wariant %s nie powiódł się", vid)
@@ -163,11 +184,42 @@ def _run_variant(pid: str, vid: str) -> None:
                                 elapsed=round(time.time() - t0, 1))
 
 
+def _el_duration(v: dict) -> float:
+    """Długość generowanego dźwięku: podana ręcznie albo od znacznika do końca fragmentu (+ zapas)."""
+    if v.get("sound_duration"):
+        return elevenlabs_client.clamp_duration(v["sound_duration"])
+    seg_len = v["end"] - v["start"]
+    if v.get("marker") is not None:
+        return elevenlabs_client.clamp_duration(v["end"] - v["marker"] + EL_PREROLL)
+    return elevenlabs_client.clamp_duration(seg_len)
+
+
+def _run_elevenlabs(pid: str, v: dict, wav: Path) -> dict:
+    """ElevenLabs → mp3 → WAV o długości fragmentu, z atakiem dźwięku dokładnie na znaczniku."""
+    raw = projects.dir(pid) / "variants" / f"{v['id']}_elevenlabs.mp3"
+    elevenlabs_client.generate(v["prompt"], _el_duration(v), v["influence"], v.get("loop", False), raw)
+    seg_len = v["end"] - v["start"]
+    attack = None
+    if v.get("marker") is not None:
+        attack = media.find_attack(raw)
+        offset = (v["marker"] - v["start"]) - (attack or 0.0)
+    else:
+        offset = 0.0
+    media.place_audio(raw, wav, seg_len, offset)
+    return {"attack_in_file": attack, "lufs_peak": media.max_momentary_lufs(wav)}
+
+
 def _queue_batch(pid: str, params: dict) -> dict:
-    spec = SPACES[params["model"]]
     batch_id = new_id("b")
     n = params["num_variants"]
-    if spec.supports_seed:
+    label = _model_label(params["model"])
+    influences = [None] * n
+    if params["model"] == EL:
+        seeds = [None] * n
+        base_inf = params.get("influence")
+        influences = [base_inf] * n if base_inf is not None else \
+            [elevenlabs_client.INFLUENCES[i % len(elevenlabs_client.INFLUENCES)] for i in range(n)]
+    elif SPACES[params["model"]].supports_seed:
         base = params.get("seed")
         seeds = [base + i for i in range(n)] if base is not None else \
             [random.randint(0, 999_999) for _ in range(n)]
@@ -183,13 +235,16 @@ def _queue_batch(pid: str, params: dict) -> dict:
         for i, seed in enumerate(seeds):
             v = {
                 "id": new_id("v"), "batch_id": batch_id, "batch_no": batch_no, "index": i + 1,
-                "model": params["model"], "model_label": spec.label,
+                "model": params["model"], "model_label": label,
                 "start": params["start"], "end": params["end"],
                 "prompt": params["prompt"], "negative_prompt": params["negative_prompt"],
                 "seed": seed, "steps": params["steps"], "cfg": params["cfg"],
                 "status": "queued", "error": None, "wav": None, "lufs": None,
                 "created": time.time(),
             }
+            if params["model"] == EL:
+                v.update(influence=influences[i], marker=params.get("marker"),
+                         sound_duration=params.get("sound_duration"), loop=params.get("loop", False))
             d["variants"].append(v)
             created.append(v)
 
@@ -217,12 +272,25 @@ def status():
         "preview_padding": config.PREVIEW_PADDING_SEC,
         "min_segment": MIN_SEGMENT,
         "models": [{
-            "key": s.key, "label": s.label, "space_id": s.space_id, "api_name": s.api_name,
+            "key": s.key, "kind": "hf", "label": s.label, "space_id": s.space_id, "api_name": s.api_name,
             "supports_seed": s.supports_seed, "supports_negative_prompt": s.supports_negative_prompt,
             "default_steps": s.default_steps, "default_cfg": s.default_cfg,
             "default_negative_prompt": s.default_negative_prompt,
             "recommended_max_duration": s.recommended_max_duration, "notes": s.notes,
-        } for s in SPACES.values()],
+            "available": True,
+        } for s in SPACES.values()] + [{
+            "key": EL, "kind": "elevenlabs", "label": elevenlabs_client.LABEL,
+            "space_id": "api.elevenlabs.io", "api_name": "/v1/sound-generation",
+            "supports_seed": False, "supports_negative_prompt": False,
+            "default_steps": None, "default_cfg": None, "default_negative_prompt": "",
+            "recommended_max_duration": elevenlabs_client.MAX_DURATION,
+            "notes": ("Nie widzi obrazu — dźwięk powstaje z opisu (wymagany). Ustaw znacznik na klatce "
+                      "kontaktu, a atak dźwięku wyląduje dokładnie w tym miejscu."),
+            "available": elevenlabs_client.available(),
+        }],
+        "elevenlabs_key_set": elevenlabs_client.available(),
+        "gemini": {"available": gemini_client.available(), "model": config.GEMINI_MODEL,
+                   "fallback": config.GEMINI_FALLBACK_MODELS},
     }
 
 
@@ -313,7 +381,7 @@ def window_loudness(pid: str, start: float, end: float, context: float = 3.0):
 @app.post("/api/projects/{pid}/generate")
 def generate(pid: str, req: GenerateRequest):
     p = _load(pid)
-    if req.model not in SPACES:
+    if req.model not in SPACES and req.model != EL:
         raise HTTPException(400, "Nieznany model.")
     total = p["info"]["duration"]
     start, end = max(0.0, req.start), min(total, req.end)
@@ -321,6 +389,8 @@ def generate(pid: str, req: GenerateRequest):
         raise HTTPException(400, f"Fragment musi mieć co najmniej {MIN_SEGMENT:.0f} s.")
     if end - start > 60:
         raise HTTPException(400, "Fragment jest za długi (max 60 s; modele są uczone na ~8-10 s).")
+    if req.model == EL:
+        return _queue_batch(pid, _elevenlabs_params(req, start, end))
     if not config.get_hf_token():
         log.warning("Generowanie bez HF_TOKEN — użyty zostanie anonimowy limit GPU.")
     spec = SPACES[req.model]
@@ -336,6 +406,25 @@ def generate(pid: str, req: GenerateRequest):
     return _queue_batch(pid, params)
 
 
+def _elevenlabs_params(req: GenerateRequest, start: float, end: float) -> dict:
+    if not elevenlabs_client.available():
+        raise HTTPException(400, "Brak ELEVENLABS_API_KEY w pliku .env — dopisz klucz i uruchom serwer ponownie.")
+    prompt = req.prompt.strip()
+    if not prompt:
+        raise HTTPException(400, "ElevenLabs nie widzi obrazu — wpisz opis dźwięku (albo użyj podpowiedzi Gemini).")
+    if end - start > elevenlabs_client.MAX_DURATION:
+        raise HTTPException(400, f"Dla ElevenLabs fragment może mieć najwyżej {elevenlabs_client.MAX_DURATION:.0f} s.")
+    marker = req.marker
+    if marker is not None and not (start - 1e-3 <= marker <= end + 1e-3):
+        raise HTTPException(400, "Znacznik akcentu musi leżeć wewnątrz zaznaczonego fragmentu.")
+    return {
+        "model": EL, "start": round(start, 3), "end": round(end, 3), "prompt": prompt,
+        "negative_prompt": "", "num_variants": req.num_variants, "seed": None, "steps": None, "cfg": None,
+        "marker": None if marker is None else round(min(max(marker, start), end), 3),
+        "influence": req.influence, "sound_duration": req.sound_duration, "loop": req.loop,
+    }
+
+
 @app.post("/api/projects/{pid}/batches/{bid}/regenerate")
 def regenerate(pid: str, bid: str):
     """Nowa pula propozycji z tymi samymi ustawieniami i fragmentem, nowe ziarna."""
@@ -346,7 +435,34 @@ def regenerate(pid: str, bid: str):
     params = {k: batch[k] for k in ("model", "start", "end", "prompt", "negative_prompt",
                                     "num_variants", "steps", "cfg")}
     params["seed"] = None
+    if batch["model"] == EL:
+        params.update({k: batch.get(k) for k in ("marker", "influence", "sound_duration")})
+        params["loop"] = batch.get("loop", False)
     return _queue_batch(pid, params)
+
+
+# ---------------------------------------------------------------------------
+# API: podpowiedź opisu dźwięku (Gemini ogląda niemy fragment)
+# ---------------------------------------------------------------------------
+@app.post("/api/projects/{pid}/suggest")
+def suggest(pid: str, req: SuggestRequest):
+    p = _load(pid)
+    if not gemini_client.available():
+        raise HTTPException(400, "Brak GEMINI_API_KEY w pliku .env — dopisz klucz i uruchom serwer ponownie.")
+    total = p["info"]["duration"]
+    start, end = max(0.0, req.start), min(total, req.end)
+    if end - start < MIN_SEGMENT:
+        raise HTTPException(400, f"Fragment musi mieć co najmniej {MIN_SEGMENT:.0f} s.")
+    if end - start > 60:
+        raise HTTPException(400, "Fragment jest za długi na podpowiedź (max 60 s).")
+    seg = _ensure_segment(p, round(start, 3), round(end, 3))
+    try:
+        res = gemini_client.suggest(seg, end - start, req.n)
+    except gemini_client.GeminiError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    entry = {"created": time.time(), "start": round(start, 3), "end": round(end, 3), **res}
+    projects.update(pid, lambda d: d.setdefault("suggestions", []).append(entry))
+    return entry
 
 
 @app.post("/api/projects/{pid}/variants/{vid}/retry")
@@ -372,6 +488,7 @@ def delete_variant(pid: str, vid: str):
     projects.update(pid, _rm)
     if v.get("wav"):
         (projects.dir(pid) / v["wav"]).unlink(missing_ok=True)
+    (projects.dir(pid) / "variants" / f"{vid}_elevenlabs.mp3").unlink(missing_ok=True)
     return {"ok": True}
 
 

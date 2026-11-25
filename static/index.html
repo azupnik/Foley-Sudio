@@ -52,6 +52,7 @@
             <div class="tl-region" id="tlRegion"></div>
             <div class="tl-handle start" id="tlHandleStart" title="Początek (I)"></div>
             <div class="tl-handle end" id="tlHandleEnd" title="Koniec (O)"></div>
+            <div class="tl-accent hidden" id="tlAccent" title="Znacznik akcentu (M)"></div>
             <div class="tl-playhead" id="tlPlayhead"></div>
           </div>
           <div class="tl-scale"><span>00:00.00</span><span id="tlTotal"></span></div>
@@ -86,7 +87,7 @@
           <button class="btn small" id="frameFwdBtn" title="Klatka naprzód (→)">klatka ▶</button>
           <button class="btn small primary-outline" id="playSelBtn" title="Odtwórz zaznaczenie (P)">▶ Odtwórz zaznaczenie</button>
           <label class="check"><input type="checkbox" id="loopSel"> pętla</label>
-          <span class="muted kbd-hint">Skróty: <kbd>Spacja</kbd> <kbd>I</kbd>/<kbd>O</kbd> <kbd>←</kbd>/<kbd>→</kbd> <kbd>Shift</kbd>+strzałki = 1 s <kbd>P</kbd></span>
+          <span class="muted kbd-hint">Skróty: <kbd>Spacja</kbd> <kbd>I</kbd>/<kbd>O</kbd> <kbd>←</kbd>/<kbd>→</kbd> <kbd>Shift</kbd>+strzałki = 1 s <kbd>P</kbd> <kbd>M</kbd> = znacznik akcentu</span>
         </div>
       </div>
 
@@ -94,24 +95,45 @@
       <div class="card">
         <div class="card-head"><h2>2. Wygeneruj propozycje</h2></div>
         <div class="field">
-          <label for="modelSelect">Model (Hugging Face Space)</label>
+          <label for="modelSelect">Źródło dźwięku</label>
           <select id="modelSelect"></select>
           <div class="hint" id="modelNotes"></div>
         </div>
+        <div class="field" id="geminiField">
+          <div class="inline gap">
+            <button type="button" class="btn small primary-outline" id="suggestBtn">💡 Podpowiedz opis (Gemini)</button>
+            <span class="muted" id="suggestInfo"></span>
+          </div>
+          <div class="suggestions" id="suggestions"></div>
+        </div>
         <div class="field">
-          <label for="promptInput">Opis dźwięku <span class="muted">(opcjonalnie, najlepiej po angielsku)</span></label>
+          <label for="promptInput">Opis dźwięku <span class="muted" id="promptHint">(opcjonalnie, najlepiej po angielsku)</span></label>
           <textarea id="promptInput" rows="3" placeholder="np. creaky wooden door opening slowly / heavy metal door slam"></textarea>
         </div>
         <div class="field" id="negField">
           <label for="negInput">Czego unikać <span class="muted">(negative prompt)</span></label>
           <input type="text" id="negInput" placeholder="np. music, speech">
         </div>
+        <div class="field el-only" id="markerField">
+          <label for="markerInput">Znacznik akcentu [s] <span class="muted">— w tym miejscu wyląduje atak dźwięku</span></label>
+          <div class="inline">
+            <input type="number" id="markerInput" step="0.01" min="0" placeholder="brak = dźwięk od początku fragmentu">
+            <button type="button" class="btn small" id="setMarkerBtn" title="Ustaw na bieżącej klatce (M)">⌖ teraz</button>
+            <button type="button" class="btn small ghost" id="clearMarkerBtn" title="Usuń znacznik">✕</button>
+          </div>
+          <div class="hint" id="markerHint">Przewiń na klatkę kontaktu (←/→ klatka po klatce) i naciśnij <kbd>M</kbd>.</div>
+        </div>
+        <div class="field row el-only" id="elOptions">
+          <label>Długość dźwięku [s] <input type="number" id="soundDurInput" min="0.5" max="30" step="0.1" placeholder="auto"></label>
+          <label>Prompt influence <input type="number" id="influenceInput" min="0" max="1" step="0.1" placeholder="0.3 / 0.6 / 0.9"></label>
+          <label class="check el-loop"><input type="checkbox" id="loopInput"> tło (zapętlone)</label>
+        </div>
         <div class="field row">
           <div>
             <label for="numVariants">Liczba propozycji</label>
             <input type="number" id="numVariants" min="1" max="8" value="3">
           </div>
-          <details class="advanced">
+          <details class="advanced" id="advancedBox">
             <summary>Zaawansowane</summary>
             <div class="adv-grid">
               <label>Seed startowy <input type="number" id="seedInput" placeholder="losowy"></label>
