@@ -1,0 +1,72 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Środowiska wirtualne
+.venv/
+venv/
+env/
+
+# Sekrety (token Hugging Face itp.)
+.env
+.env.*
+!.env.example
+
+# Dane aplikacji (wgrane filmy, warianty, eksporty)
+data/
+
+# Logi
+*.log
+
+# IDE / edytory
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# System
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+.Trash-*/
+
+# Asystenci AI / agenci kodu
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+.cursor/
+.cursorrules
+.cursorignore
+.cursorindexingignore
+.codex/
+AGENTS.md
+.aider*
+.continue/
+.windsurf/
+.windsurfrules
+.gemini/
+GEMINI.md
+.junie/
+.copilot/
+.github/copilot-instructions.md
+.cline/
+.clinerules
+.roo/
+.roomodes
+.kiro/
+.qodo/
+.tabnine/
+.codeium/
+.zed/
+.amazonq/
+.augment/
+.trae/
