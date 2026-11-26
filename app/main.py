@@ -385,7 +385,7 @@ def generate(pid: str, req: GenerateRequest):
         raise HTTPException(400, "Nieznany model.")
     total = p["info"]["duration"]
     start, end = max(0.0, req.start), min(total, req.end)
-    if end - start < MIN_SEGMENT:
+    if round(end - start, 3) < MIN_SEGMENT:  # np. 4.52-3.52 w float daje 0.9999999
         raise HTTPException(400, f"Fragment musi mieć co najmniej {MIN_SEGMENT:.0f} s.")
     if end - start > 60:
         raise HTTPException(400, "Fragment jest za długi (max 60 s; modele są uczone na ~8-10 s).")
@@ -451,7 +451,7 @@ def suggest(pid: str, req: SuggestRequest):
         raise HTTPException(400, "Brak GEMINI_API_KEY w pliku .env — dopisz klucz i uruchom serwer ponownie.")
     total = p["info"]["duration"]
     start, end = max(0.0, req.start), min(total, req.end)
-    if end - start < MIN_SEGMENT:
+    if round(end - start, 3) < MIN_SEGMENT:  # np. 4.52-3.52 w float daje 0.9999999
         raise HTTPException(400, f"Fragment musi mieć co najmniej {MIN_SEGMENT:.0f} s.")
     if end - start > 60:
         raise HTTPException(400, "Fragment jest za długi na podpowiedź (max 60 s).")

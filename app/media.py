@@ -290,12 +290,12 @@ class MixSettings:
 
 
 def check_overlaps(placements: list[Placement]) -> None:
-    ps = sorted(placements, key=lambda p: p.start)
-    for a, b in zip(ps, ps[1:]):
-        if b.start < a.end - 1e-6:
-            raise ValueError(
-                f"Wybrane fragmenty nachodzą na siebie ({a.start:.2f}-{a.end:.2f} s "
-                f"i {b.start:.2f}-{b.end:.2f} s). Wybierz po jednym wariancie na fragment.")
+    """Fragmenty mogą na siebie nachodzić (warstwy: np. tło na cały fragment + osobne uderzenia
+    z ElevenLabs). Miks to sumuje, a oryginał jest wyciszany w sumie wszystkich fragmentów.
+    Zostawione tylko sprawdzenie, czy każdy fragment ma sensowną długość."""
+    for p in placements:
+        if p.end - p.start <= 0:
+            raise ValueError(f"Pusty fragment ({p.start:.2f}-{p.end:.2f} s).")
 
 
 def _build_mix_filter(placements: list[Placement], settings: MixSettings, total: float,
