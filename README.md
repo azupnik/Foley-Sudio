@@ -11,7 +11,7 @@ wybrana propozycja jest wklejona w zaznaczony przedział. Reszta filmu zostaje n
 ## Struktura projektu
 
 ```
-Foley-Sudio/
+Foley-Studio/
 ├── run.py                  # uruchomienie serwera (python run.py)
 ├── diagnose_space.py       # test Space'a: aktualne API + próba w obu formatach wideo
 ├── requirements.txt
@@ -51,7 +51,7 @@ Jeśli nie chcesz dodawać go do PATH, wpisz pełne ścieżki w `.env` (`FFMPEG_
 ### 3. Środowisko i biblioteki
 
 ```bash
-cd Foley-Sudio
+cd Foley-Studio
 python -m venv .venv
 # Windows:            .venv\Scripts\activate
 # macOS / Linux:      source .venv/bin/activate
